@@ -10338,6 +10338,8 @@ def _cmd_update_impl(args, gateway_mode: bool):
 
         print()
         print("✓ Code updated!")
+        if switched_branches:
+            print(f"  ✓ Now on branch '{branch}'")
 
         # Seed the model-catalog disk cache from the freshly-pulled checkout.
         # The repo ships the canonical catalog at

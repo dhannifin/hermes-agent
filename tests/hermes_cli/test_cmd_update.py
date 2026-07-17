@@ -468,6 +468,42 @@ class TestCmdUpdateBranchFallback:
 
     @patch("shutil.which", return_value=None)
     @patch("subprocess.run")
+    def test_branch_switch_to_existing_current_target_refreshes_installation(
+        self, mock_run, _mock_which, mock_args, capsys
+    ):
+        """An existing current target also needs refresh after branch switch."""
+        from hermes_cli import main as hm
+
+        mock_run.side_effect = _make_run_side_effect(
+            branch="carry/local-patches", verify_ok=False, commit_count="0"
+        )
+
+        with patch.object(
+            hm, "_install_python_dependencies_with_optional_fallback"
+        ) as install_mock, patch.object(
+            hm, "_refresh_active_lazy_features"
+        ), patch.object(
+            hm, "_update_node_dependencies", return_value=[]
+        ), patch.object(
+            hm, "_build_web_ui"
+        ), patch.object(
+            hm, "_clear_bytecode_cache", return_value=0
+        ):
+            cmd_update(mock_args)
+
+        captured = capsys.readouterr()
+        assert "refreshing installation after branch switch" in captured.out
+        assert "Now on branch 'main'" in captured.out
+        assert "Already up to date!" not in captured.out
+        install_mock.assert_called_once()
+
+        commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
+        assert any(c.endswith("checkout main") for c in commands)
+        assert not any("checkout -B main origin/main" in c for c in commands)
+        assert len([c for c in commands if "pull" in c]) == 1
+
+    @patch("shutil.which", return_value=None)
+    @patch("subprocess.run")
     def test_update_on_fork_checks_upstream_when_origin_up_to_date(
         self, mock_run, _mock_which, mock_args, capsys
     ):
