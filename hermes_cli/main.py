@@ -9937,7 +9937,8 @@ def _cmd_update_impl(args, gateway_mode: bool):
         # "always update against main" behavior; for any other target it's
         # the same thing — get HEAD onto the requested branch first, then
         # fast-forward.
-        if current_branch != branch:
+        switched_branches = current_branch != branch
+        if switched_branches:
             label = (
                 "detached HEAD"
                 if current_branch == "HEAD"
@@ -9997,7 +9998,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
         )
         commit_count = int(result.stdout.strip())
 
-        if commit_count == 0:
+        if commit_count == 0 and not switched_branches:
             _invalidate_update_cache()
 
             # Even if origin is up to date, the fork may be behind upstream
@@ -10075,7 +10076,16 @@ def _cmd_update_impl(args, gateway_mode: bool):
             _resume_windows_gateways_after_update(_windows_gateway_resume)
             return
 
-        print(f"→ Found {commit_count} new commit(s)")
+        if commit_count == 0:
+            # Switching to a target branch that is already at origin/<branch>
+            # still changes the installed source tree. This commonly happens
+            # when a managed install is running from a carry branch and has no
+            # local main yet: checkout -B creates main directly at origin/main,
+            # making the rev-list count zero even though dependencies, built
+            # assets, and bundled skills still belong to the prior checkout.
+            print("→ Target branch is current; refreshing installation after branch switch...")
+        else:
+            print(f"→ Found {commit_count} new commit(s)")
 
         print("→ Pulling updates...")
         update_succeeded = False
@@ -10173,6 +10183,20 @@ def _cmd_update_impl(args, gateway_mode: bool):
                         git_cmd,
                         PROJECT_ROOT,
                         auto_stash_ref,
+                    )
+                elif switched_branches:
+                    # The stash belongs to the branch we started on. Applying
+                    # it after checkout would copy those edits onto the update
+                    # target, which can create conflicts or silently dirty the
+                    # managed checkout. Keep it intact for explicit restoration
+                    # on the original branch instead.
+                    print(
+                        f"  ℹ️  Local changes from '{current_branch}' preserved in stash "
+                        f"(ref: {auto_stash_ref})"
+                    )
+                    print(
+                        f"  Restore on the original branch with: git checkout {current_branch} "
+                        "&& git stash apply"
                     )
                 else:
                     _restore_stashed_changes(
