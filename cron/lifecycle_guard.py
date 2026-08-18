@@ -55,11 +55,12 @@ class GatewayLifecycleBlocked(ValueError):
 # actual shell-command-shaped strings, not on prose.
 _GATEWAY_LIFECYCLE_PATTERN = re.compile(
     r"(?i)"
-    # Branch A: `hermes gateway restart|stop` — the canonical foot-gun.
+    # Branch A: `hermes [--profile NAME] gateway restart|stop` — the
+    # canonical foot-gun, including valid global profile selectors.
     # `start` is intentionally excluded: starting a gateway from inside a
     # gateway is benign (a no-op or "already running" error), and a
     # legitimate cron job might start a sibling profile's gateway.
-    r"(?:hermes\s+gateway\s+(?:restart|stop))"
+    r"(?:hermes\s+(?:(?:(?:-p|--profile)\s+\S+|--profile=\S+)\s+)*gateway\s+(?:restart|stop))"
     # Branch B: launchctl ops on a hermes-gateway label. macOS launchd
     # labels look like `ai.hermes.gateway` / `hermes-gateway`. Requiring the
     # gateway identifier prevents blocking unrelated hermes services (e.g.
@@ -79,6 +80,25 @@ _GATEWAY_LIFECYCLE_PATTERN = re.compile(
     # token orders because real reproductions show both.
     r"|(?:p?kill\b[^\n]*\bhermes\b[^\n]*\bgateway)"
     r"|(?:p?kill\b[^\n]*\bgateway\b[^\n]*\bhermes)"
+    # Branch E: dynamic shell aliases assigned to Hermes, including quoted or
+    # braced variable expansion (``h=hermes; "$h" gateway restart``).
+    r"|(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*['\"]?(?:command\s+)?hermes['\"]?"
+    r"\s*(?:;|\n)\s*(?:['\"]?\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)['\"]?)"
+    r"\s+gateway\s+(?:restart|stop)\b)"
+    # Branch F: shell function wrappers around Hermes, including POSIX
+    # ``name() {}`` and Bash ``function name {}`` / ``function name() {}``
+    # forms discovered inside referenced scripts.
+    r"|(?:(?:(?:function\s+[A-Za-z_][A-Za-z0-9_]*(?:\s*\(\))?)|"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*\s*\(\)))\s*\{"
+    r"(?:(?:[$]\{[^}]*\}|[^}])*)\bhermes\b"
+    r"(?:(?:[$]\{[^}]*\}|[^}])*)\}\s*(?:;|\n)?\s*(?:command\s+)?"
+    r"[A-Za-z_][A-Za-z0-9_]*\s+gateway\s+(?:restart|stop)\b)"
+    # Branch G: direct use of the gateway PID helper plus SIGUSR1/os.kill,
+    # regardless of formatting, aliases, annotations, or line distance inside
+    # inline code / a referenced helper. This intentionally fails closed for
+    # Python content that combines the live gateway PID helper with signaling.
+    r"|(?:(?=[\s\S]*\bget_running_pid\s*\()"
+    r"(?=[\s\S]*(?:\bSIGUSR1\b|\bos[.]kill\s*\())[^\0]+)"
 )
 
 
@@ -105,6 +125,8 @@ def contains_gateway_lifecycle_command(text: str) -> bool:
 
 _SHELL_EXECUTABLES = frozenset({"sh", "bash", "dash", "ksh", "zsh"})
 _SHELL_OPTIONS_WITH_VALUES = frozenset({"-O", "+O", "-o", "+o"})
+_PYTHON_EXECUTABLE = re.compile(r"^python(?:\d+(?:[.]\d+)*)?$", re.IGNORECASE)
+_PYTHON_OPTIONS_WITH_VALUES = frozenset({"-W", "-X"})
 _MAX_REFERENCED_SCRIPT_BYTES = 1024 * 1024
 _MAX_REFERENCED_SCRIPT_DEPTH = 8
 _CONTROL_CHARS = frozenset(";&|()")
@@ -348,7 +370,7 @@ def _iter_referenced_shell_scripts(
     *,
     cwd: Optional[str] = None,
 ) -> Iterator[Path]:
-    """Yield scripts executed directly or through a POSIX shell."""
+    """Yield scripts executed directly or through a shell/Python interpreter."""
     for segment in _iter_command_segments(command):
         index = _command_token_index(segment)
         if index is None:
@@ -384,6 +406,30 @@ def _iter_referenced_shell_scripts(
                 "-c",
                 "--command",
             }:
+                resolved = _resolve_terminal_script_path(arguments[arg_index], cwd)
+                if resolved is not None:
+                    yield resolved
+            continue
+
+        if _PYTHON_EXECUTABLE.fullmatch(executable_name):
+            arguments = segment[index + 1 :]
+            arg_index = 0
+            while arg_index < len(arguments):
+                argument = arguments[arg_index]
+                if argument == "--":
+                    arg_index += 1
+                    break
+                if argument in {"-c", "-m"}:
+                    arg_index = len(arguments)
+                    break
+                if argument in _PYTHON_OPTIONS_WITH_VALUES:
+                    arg_index += 2
+                    continue
+                if argument.startswith("-"):
+                    arg_index += 1
+                    continue
+                break
+            if arg_index < len(arguments):
                 resolved = _resolve_terminal_script_path(arguments[arg_index], cwd)
                 if resolved is not None:
                     yield resolved

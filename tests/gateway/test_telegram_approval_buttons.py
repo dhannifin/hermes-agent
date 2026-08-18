@@ -93,6 +93,7 @@ class TestTelegramExecApproval:
             command="rm -rf /important",
             session_key="agent:main:telegram:group:12345:99",
             description="dangerous deletion",
+            request_id="host-request-42",
         )
 
         assert result.success is True
@@ -104,6 +105,10 @@ class TestTelegramExecApproval:
         assert "rm -rf /important" in kwargs["text"]
         assert "dangerous deletion" in kwargs["text"]
         assert kwargs["reply_markup"] is not None  # InlineKeyboardMarkup
+        assert adapter._approval_state[1] == (
+            "agent:main:telegram:group:12345:99",
+            "host-request-42",
+        )
 
 
     @pytest.mark.asyncio
@@ -215,7 +220,10 @@ class TestTelegramApprovalCallback:
         rest of a long-running turn after a button click.
         """
         adapter = _make_adapter()
-        adapter._approval_state[5] = "agent:main:telegram:group:12345:99"
+        adapter._approval_state[5] = (
+            "agent:main:telegram:group:12345:99",
+            "host-request-5",
+        )
         adapter.pause_typing_for_chat("12345")
         assert "12345" in adapter._typing_paused
 
@@ -233,11 +241,17 @@ class TestTelegramApprovalCallback:
         update.callback_query = query
         context = MagicMock()
 
+        resolver = MagicMock(return_value=1)
         with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
-            with patch("tools.approval.resolve_gateway_approval", return_value=1):
+            with patch("tools.approval.resolve_gateway_approval", resolver):
                 await adapter._handle_callback_query(update, context)
 
         assert "12345" not in adapter._typing_paused
+        resolver.assert_called_once_with(
+            "agent:main:telegram:group:12345:99",
+            "once",
+            request_id="host-request-5",
+        )
 
 
     @pytest.mark.asyncio

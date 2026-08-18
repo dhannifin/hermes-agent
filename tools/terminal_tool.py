@@ -373,11 +373,27 @@ def _docker_has_host_access(config: Dict[str, Any]) -> bool:
 
 
 def _check_all_guards(command: str, env_type: str,
-                      has_host_access: bool = False) -> dict:
+                      has_host_access: bool = False,
+                      require_fresh_human: bool = False) -> dict:
     """Delegate to consolidated guard (tirith + dangerous cmd) with CLI callback."""
     return _check_all_guards_impl(command, env_type,
                                   approval_callback=_get_approval_callback(),
-                                  has_host_access=has_host_access)
+                                  has_host_access=has_host_access,
+                                  require_fresh_human=require_fresh_human)
+
+
+def _is_exact_current_gateway_restart(command: str) -> bool:
+    """Return True only for the literal current-profile restart command."""
+    return command == "hermes gateway restart"
+
+
+def _request_current_gateway_restart() -> bool:
+    """Request the running gateway's existing graceful SIGUSR1 restart path."""
+    from gateway.status import get_running_pid
+    from hermes_cli.gateway import _request_gateway_self_restart
+
+    pid = get_running_pid()
+    return bool(pid and _request_gateway_self_restart(pid))
 
 
 # Allowlist: characters that can legitimately appear in directory paths.
@@ -2764,6 +2780,54 @@ def terminal_tool(
         from tools.approval import get_current_session_key
 
         session_key = get_current_session_key(default="") or (task_id or "")
+
+        # Narrow exception: an exact local foreground restart may ask the
+        # current gateway to use its existing graceful SIGUSR1 path, but only
+        # after a fresh human approval for this invocation. Do not spawn the
+        # CLI command: it would be killed with its gateway parent.
+        _approved_restart_candidate = (
+            os.environ.get("_HERMES_GATEWAY") == "1"
+            and env_type == "local"
+            and not background
+            and not pty
+            and not force
+            and _is_exact_current_gateway_restart(command)
+        )
+        if _approved_restart_candidate:
+            approval = _check_all_guards(
+                command,
+                env_type,
+                has_host_access=False,
+                require_fresh_human=True,
+            )
+            if not approval.get("approved") or not approval.get("user_approved"):
+                return json.dumps({
+                    "output": "",
+                    "exit_code": 1,
+                    "error": approval.get("message") or (
+                        "Blocked: a fresh one-time human approval is required."
+                    ),
+                    "status": "blocked",
+                }, ensure_ascii=False)
+            if not _request_current_gateway_restart():
+                return json.dumps({
+                    "output": "",
+                    "exit_code": 1,
+                    "error": (
+                        "Approved restart could not be requested because the "
+                        "current gateway ancestor could not be reached."
+                    ),
+                    "status": "error",
+                }, ensure_ascii=False)
+            return json.dumps({
+                "output": (
+                    "Gateway restart requested; the active turn will drain "
+                    "before relaunch."
+                ),
+                "exit_code": 0,
+                "error": None,
+                "status": "restart_requested",
+            }, ensure_ascii=False)
 
         # Hard-block: gateway lifecycle commands (systemctl/launchctl/hermes
         # restart|stop targeting hermes-gateway) must never run inside the

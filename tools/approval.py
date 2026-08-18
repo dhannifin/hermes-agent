@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import uuid
 from typing import Optional
 from hermes_cli.config import cfg_get
 
@@ -2446,7 +2447,8 @@ class _ApprovalEntry:
 
     def __init__(self, data: dict):
         self.event = threading.Event()
-        self.data = data          # command, description, pattern_keys, …
+        self.data = dict(data)    # command, description, pattern_keys, …
+        self.data.setdefault("request_id", uuid.uuid4().hex)
         self.result: Optional[str] = None  # "once"|"session"|"always"|"deny"
         # Optional free-text reason supplied with an explicit deny
         # (``/deny <reason>``) so the agent can adapt instead of only
@@ -2485,13 +2487,14 @@ def unregister_gateway_notify(session_key: str) -> None:
 
 def resolve_gateway_approval(session_key: str, choice: str,
                              resolve_all: bool = False,
-                             reason: Optional[str] = None) -> int:
+                             reason: Optional[str] = None,
+                             request_id: Optional[str] = None) -> int:
     """Called by the gateway's /approve or /deny handler to unblock
     waiting agent thread(s).
 
-    When *resolve_all* is True every pending approval in the session is
-    resolved at once (``/approve all``).  Otherwise only the oldest one
-    is resolved (FIFO).
+    Fresh-human approving choices are request-bound: without *request_id*,
+    legacy text approval skips them so stale consent cannot authorize a newer
+    sensitive operation. Unbound denial remains permitted.
 
     *reason* is an optional free-text explanation attached to an explicit
     deny (``/deny <reason>``).  It is relayed back to the agent in the
@@ -2503,11 +2506,37 @@ def resolve_gateway_approval(session_key: str, choice: str,
         queue = _gateway_queues.get(session_key)
         if not queue:
             return 0
-        if resolve_all:
-            targets = list(queue)
-            queue.clear()
+        if request_id:
+            targets = [
+                entry
+                for entry in queue
+                if entry.data.get("request_id") == request_id
+            ]
+            if not targets:
+                return 0
+            queue[:] = [entry for entry in queue if entry not in targets]
+        elif resolve_all:
+            targets = [
+                entry
+                for entry in queue
+                if choice == "deny" or not entry.data.get("require_request_id")
+            ]
+            if not targets:
+                return 0
+            queue[:] = [entry for entry in queue if entry not in targets]
         else:
-            targets = [queue.pop(0)]
+            target_index = next(
+                (
+                    index
+                    for index, entry in enumerate(queue)
+                    if choice == "deny"
+                    or not entry.data.get("require_request_id")
+                ),
+                None,
+            )
+            if target_index is None:
+                return 0
+            targets = [queue.pop(target_index)]
         if not queue:
             _gateway_queues.pop(session_key, None)
 
@@ -3645,9 +3674,10 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
         surface=surface,
     )
 
-    # Notify the user (bridges sync agent thread → async gateway)
+    # Notify the user with the authoritative queued snapshot so the generated
+    # request_id is bound to the rendered decision controls.
     try:
-        notify_cb(approval_data)
+        notify_cb(dict(entry.data))
     except Exception as exc:
         logger.warning("Gateway approval notify failed: %s", exc)
         _drop_entry()
@@ -3733,7 +3763,8 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
 
 def check_all_command_guards(command: str, env_type: str,
                              approval_callback=None,
-                             has_host_access: bool = False) -> dict:
+                             has_host_access: bool = False,
+                             require_fresh_human: bool = False) -> dict:
     """Run all pre-exec security checks and return a single approval decision.
 
     Gathers findings from tirith and dangerous-command detection, then
@@ -3744,10 +3775,18 @@ def check_all_command_guards(command: str, env_type: str,
     ``has_host_access`` is True when a Docker sandbox bind-mounts host paths;
     such a session is no longer isolated, so it goes through the normal flow
     instead of the container fast-path.
+
+    ``require_fresh_human`` disables every reusable or automated approval
+    source and suppresses persistence of the resulting decision. It is for
+    operations where consent must be fresh and one-shot.
     """
     # Skip isolated container backends for both checks. Docker stops skipping
-    # once host paths are bind-mounted into the sandbox.
-    if _should_skip_container_guards(env_type, has_host_access=has_host_access):
+    # once host paths are bind-mounted into the sandbox. A fresh-human request
+    # can never take this auto-approval path.
+    if (
+        not require_fresh_human
+        and _should_skip_container_guards(env_type, has_host_access=has_host_access)
+    ):
         return {"approved": True, "message": None}
 
     # Hardline floor: unconditional block for catastrophic commands
@@ -3782,15 +3821,28 @@ def check_all_command_guards(command: str, env_type: str,
     # --yolo or approvals.mode=off: bypass all approval prompts.
     # Gateway /yolo is session-scoped; CLI --yolo remains process-scoped.
     approval_mode = _get_approval_mode()
-    if _YOLO_MODE_FROZEN or is_current_session_yolo_enabled() or approval_mode == "off":
+    if not require_fresh_human and (
+        _YOLO_MODE_FROZEN
+        or is_current_session_yolo_enabled()
+        or approval_mode == "off"
+    ):
         return {"approved": True, "message": None}
 
-    if _command_matches_permanent_allowlist(command):
+    if not require_fresh_human and _command_matches_permanent_allowlist(command):
         return {"approved": True, "message": None}
 
     is_cli = _is_interactive_cli()
     is_gateway = _is_gateway_approval_context()
     is_ask = env_var_enabled("HERMES_EXEC_ASK")
+
+    if require_fresh_human and not (is_cli or is_gateway or is_ask):
+        return {
+            "approved": False,
+            "message": (
+                "BLOCKED: fresh human approval was required, but no human "
+                "approval surface is available."
+            ),
+        }
 
     # Preserve the existing non-interactive behavior: outside CLI/gateway/ask
     # flows, we do not block on approvals and we skip external guard work.
@@ -3923,12 +3975,19 @@ def check_all_command_guards(command: str, env_type: str,
         rule_id = findings[0].get("rule_id", "unknown") if findings else "unknown"
         tirith_key = f"tirith:{rule_id}"
         tirith_desc = _format_tirith_description(tirith_result)
-        if not is_approved(session_key, tirith_key):
+        if require_fresh_human or not is_approved(session_key, tirith_key):
             warnings.append((tirith_key, tirith_desc, True))
 
     if is_dangerous:
-        if not is_approved(session_key, pattern_key):
+        if require_fresh_human or not is_approved(session_key, pattern_key):
             warnings.append((pattern_key, description, False))
+
+    if require_fresh_human and not warnings:
+        warnings.append((
+            "fresh-human-approval",
+            "fresh one-time human approval required",
+            True,
+        ))
 
     # Nothing to warn about
     if not warnings:
@@ -3939,7 +3998,7 @@ def check_all_command_guards(command: str, env_type: str,
     # Inspired by OpenAI Codex's Smart Approvals guardian subagent
     # (openai/codex#13860).
     smart_denied_for_owner = False
-    if approval_mode == "smart":
+    if approval_mode == "smart" and not require_fresh_human:
         combined_desc_for_llm = "; ".join(desc for _, desc, _ in warnings)
         observer_payload = _prepare_smart_approval_observer(
             command=command,
@@ -4026,12 +4085,19 @@ def check_all_command_guards(command: str, env_type: str,
                 # must not offer a permanent scope.  Otherwise offer Always
                 # whenever any dangerous-pattern warning can actually be
                 # persisted (pure-tirith prompts stay session-max).
-                "allow_permanent": has_permanent_capable and not smart_denied_for_owner,
+                "allow_permanent": (
+                    has_permanent_capable
+                    and not smart_denied_for_owner
+                    and not require_fresh_human
+                ),
                 # Session approval is safe for every non-Smart-DENY prompt —
                 # including pure-tirith ones, where the persistence layer
                 # already caps scope at session. Adapters use this to render
                 # a session tier independently of the permanent tier.
-                "allow_session": not smart_denied_for_owner,
+                "allow_session": (
+                    not smart_denied_for_owner and not require_fresh_human
+                ),
+                "require_request_id": require_fresh_human,
             }
             if smart_denied_for_owner:
                 approval_data["smart_denied"] = True
@@ -4088,10 +4154,10 @@ def check_all_command_guards(command: str, env_type: str,
                     "deny_reason": deny_reason,
                 }
 
-            # A smart-DENY owner override is always one operation, even if an
-            # older client returns "session" or "always". Manual and ESCALATE
-            # choices retain their existing persistence semantics.
-            if not smart_denied_for_owner:
+            # A smart-DENY owner override and every fresh-human approval are
+            # always one operation, even if an older client returns a broader
+            # scope.
+            if not smart_denied_for_owner and not require_fresh_human:
                 for key, _, is_tirith in warnings:
                     if choice == "session" or (choice == "always" and is_tirith):
                         approve_session(session_key, key)
@@ -4151,7 +4217,11 @@ def check_all_command_guards(command: str, env_type: str,
     choice = prompt_dangerous_approval(
         command,
         combined_desc,
-        allow_permanent=has_permanent_capable and not smart_denied_for_owner,
+        allow_permanent=(
+            has_permanent_capable
+            and not smart_denied_for_owner
+            and not require_fresh_human
+        ),
         smart_denied=smart_denied_for_owner,
         approval_callback=approval_callback,
     )
@@ -4203,9 +4273,9 @@ def check_all_command_guards(command: str, env_type: str,
             "user_consent": False,
         }
 
-    # Smart-DENY owner overrides are one-operation scoped. Preserve existing
-    # persistence for manual mode and smart ESCALATE.
-    if not smart_denied_for_owner:
+    # Smart-DENY owner overrides and fresh-human approvals are one-operation
+    # scoped. Preserve existing persistence for manual mode and smart ESCALATE.
+    if not smart_denied_for_owner and not require_fresh_human:
         for key, _, is_tirith in warnings:
             if choice == "session" or (choice == "always" and is_tirith):
                 # tirith: session only (no permanent broad allowlisting)

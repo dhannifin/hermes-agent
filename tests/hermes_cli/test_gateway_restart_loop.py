@@ -28,6 +28,9 @@ class TestGatewayLifecyclePattern:
     @pytest.mark.parametrize("text", [
         "hermes gateway restart",
         "hermes gateway stop",
+        "hermes -p other gateway restart",
+        "hermes --profile other gateway restart",
+        "hermes --profile=other gateway restart",
         "hermes  gateway  restart",         # double spaces
         "Hermez Gateway Restart".lower().replace("z", "s"),  # case handled
         "HERMES GATEWAY RESTART",           # uppercase
@@ -268,7 +271,23 @@ class TestTerminalToolGatewayLifecycleGuard:
         "systemctl restart hermes-gateway",
         "systemctl --user restart hermes-gateway",
         "systemctl stop hermes-gateway.service",
-        "hermes gateway restart",
+        "hermes gateway stop",
+        "hermes gateway restart --all",
+        " hermes gateway restart",
+        "env FOO=bar hermes gateway restart",
+        "h=hermes; $h gateway restart",
+        'h=hermes; "$h" gateway restart',
+        "h=hermes; ${h} gateway restart",
+        'h() { hermes "$@"; }; h gateway restart',
+        'h=hermes\n"$h" gateway restart',
+        'h() {\n  hermes "$@"\n}\nh gateway restart',
+        'function h {\n  hermes "${@}"\n}\ncommand h gateway restart',
+        'function h() { hermes "$@"; }; h gateway restart',
+        (
+            'python -c "import os, signal; from gateway.status import '
+            'get_running_pid; os.kill(get_running_pid(), signal.SIGUSR1)"'
+        ),
+        "hermes gateway restart && echo restarted",
         "launchctl kickstart gui/501/ai.hermes.gateway",
         # #62891 exact reported shape and its bootstrap sibling.
         "launchctl submit -l ai.hermes.gateway-hard-restart-no-photon-notice -- /bin/sh ~/.hermes/scripts/hard_restart_gateway_no_photon_notice.sh",
@@ -285,13 +304,150 @@ class TestTerminalToolGatewayLifecycleGuard:
         assert result["exit_code"] == 1
         assert "Blocked" in result["error"]
 
-    def test_force_true_cannot_bypass_block(self, monkeypatch):
+    @pytest.mark.parametrize("cmd", [
+        "systemctl restart hermes-gateway",
+        "hermes --profile other gateway restart",
+        "h=hermes; $h gateway restart",
+        'h=hermes; "$h" gateway restart',
+        "h=hermes; ${h} gateway restart",
+        'h() { hermes "$@"; }; h gateway restart',
+        'h=hermes\n"$h" gateway restart',
+        'h() {\n  hermes "$@"\n}\nh gateway restart',
+        'function h {\n  hermes "${@}"\n}\ncommand h gateway restart',
+        'function h() { hermes "$@"; }; h gateway restart',
+        (
+            'python -c "import os, signal; from gateway.status import '
+            'get_running_pid; os.kill(get_running_pid(), signal.SIGUSR1)"'
+        ),
+    ])
+    def test_force_true_cannot_bypass_block(self, monkeypatch, cmd):
         import tools.terminal_tool as tt
         self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
 
-        result = json.loads(tt.terminal_tool(
-            command="systemctl restart hermes-gateway", force=True
-        ))
+        result = json.loads(tt.terminal_tool(command=cmd, force=True))
+
+        assert result["exit_code"] == 1
+        assert "Blocked" in result["error"]
+
+    def test_exact_restart_uses_fresh_approval_and_safe_signal_path(
+        self, monkeypatch
+    ):
+        import tools.terminal_tool as tt
+
+        self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
+        guard_calls = []
+        requested = []
+
+        def approve_once(*args, **kwargs):
+            guard_calls.append(kwargs)
+            return {"approved": True, "user_approved": True}
+
+        monkeypatch.setattr(tt, "_check_all_guards", approve_once)
+        monkeypatch.setattr(
+            tt,
+            "_request_current_gateway_restart",
+            lambda: requested.append(True) or True,
+        )
+
+        result = json.loads(tt.terminal_tool(command="hermes gateway restart"))
+
+        assert result["exit_code"] == 0
+        assert result["status"] == "restart_requested"
+        assert requested == [True]
+        assert guard_calls == [{
+            "has_host_access": False,
+            "require_fresh_human": True,
+        }]
+
+    @pytest.mark.parametrize("approval", [
+        {"approved": True},
+        {"approved": True, "smart_approved": True},
+        {"approved": False, "message": "denied"},
+    ])
+    def test_exact_restart_rejects_nonhuman_or_denied_approval(
+        self, monkeypatch, approval
+    ):
+        import tools.terminal_tool as tt
+
+        self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
+        monkeypatch.setattr(tt, "_check_all_guards", lambda *a, **k: approval)
+        monkeypatch.setattr(
+            tt,
+            "_request_current_gateway_restart",
+            lambda: (_ for _ in ()).throw(
+                AssertionError("restart signal must not be requested")
+            ),
+        )
+
+        result = json.loads(tt.terminal_tool(command="hermes gateway restart"))
+
+        assert result["exit_code"] == 1
+        assert result["status"] == "blocked"
+
+    def test_approved_restart_reports_signal_path_failure(self, monkeypatch):
+        import tools.terminal_tool as tt
+
+        self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
+        monkeypatch.setattr(
+            tt,
+            "_check_all_guards",
+            lambda *a, **k: {"approved": True, "user_approved": True},
+        )
+        monkeypatch.setattr(tt, "_request_current_gateway_restart", lambda: False)
+
+        result = json.loads(tt.terminal_tool(command="hermes gateway restart"))
+
+        assert result["exit_code"] == 1
+        assert result["status"] == "error"
+        assert "could not be reached" in result["error"]
+
+    @pytest.mark.parametrize("kwargs", [
+        {"force": True},
+        {"background": True},
+        {"pty": True},
+    ])
+    def test_exact_restart_noncanonical_modes_remain_blocked(
+        self, monkeypatch, kwargs
+    ):
+        import tools.terminal_tool as tt
+
+        self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
+        monkeypatch.setattr(
+            tt,
+            "_check_all_guards",
+            lambda *a, **k: (_ for _ in ()).throw(
+                AssertionError("unsafe mode must be blocked before approval")
+            ),
+        )
+
+        result = json.loads(
+            tt.terminal_tool(command="hermes gateway restart", **kwargs)
+        )
+
+        assert result["exit_code"] == 1
+        assert "Blocked" in result["error"]
+
+    @pytest.mark.parametrize("env_type", ["docker", "ssh"])
+    def test_exact_restart_nonlocal_environments_remain_blocked(
+        self, monkeypatch, env_type
+    ):
+        import tools.terminal_tool as tt
+
+        self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
+        config = self._minimal_config()
+        config["env_type"] = env_type
+        if env_type == "docker":
+            config["docker_image"] = "test-image"
+        monkeypatch.setattr(tt, "_get_env_config", lambda: config)
+        monkeypatch.setattr(
+            tt,
+            "_check_all_guards",
+            lambda *a, **k: (_ for _ in ()).throw(
+                AssertionError("nonlocal restart must be blocked before approval")
+            ),
+        )
+
+        result = json.loads(tt.terminal_tool(command="hermes gateway restart"))
 
         assert result["exit_code"] == 1
         assert "Blocked" in result["error"]
@@ -306,6 +462,74 @@ class TestTerminalToolGatewayLifecycleGuard:
         self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
 
         result = json.loads(tt.terminal_tool(command=f"/bin/bash {script}"))
+
+        assert result["exit_code"] == 1
+        assert "referenced script" in result["error"]
+
+    def test_blocks_direct_sigusr1_hidden_in_referenced_script(
+        self, monkeypatch, tmp_path
+    ):
+        import tools.terminal_tool as tt
+
+        script = tmp_path / "restart_gateway.py"
+        script.write_text(
+            "from gateway.status import get_running_pid\n"
+            "import os, signal\n"
+            "os.kill(get_running_pid(), signal.SIGUSR1)\n",
+            encoding="utf-8",
+        )
+        self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
+
+        result = json.loads(
+            tt.terminal_tool(command=f"python {script}", force=True)
+        )
+
+        assert result["exit_code"] == 1
+        assert "referenced script" in result["error"]
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            (
+                "from gateway.status import get_running_pid\n"
+                "import os, signal\n"
+                "gateway_pid = get_running_pid()\n"
+                "os.kill(gateway_pid, signal.SIGUSR1)\n"
+            ),
+            (
+                "from gateway.status import get_running_pid\n"
+                "import os, signal\n"
+                "gateway_pid: int = get_running_pid()\n"
+                "os.kill(gateway_pid, signal.SIGUSR1)\n"
+            ),
+            (
+                "from gateway.status import get_running_pid\n"
+                "import os, signal\n"
+                "gateway_pid = get_running_pid()\n"
+                "sig = signal.SIGUSR1\n"
+                "os.kill(gateway_pid, sig)\n"
+            ),
+            (
+                "from gateway.status import get_running_pid\n"
+                "import os, signal\n"
+                "gateway_pid = get_running_pid()\n"
+                + ("# harmless padding\n" * 300)
+                + "os.kill(gateway_pid, signal.SIGUSR1)\n"
+            ),
+        ],
+    )
+    def test_blocks_split_pid_sigusr1_hidden_in_referenced_script(
+        self, monkeypatch, tmp_path, body
+    ):
+        import tools.terminal_tool as tt
+
+        script = tmp_path / "restart_gateway_split.py"
+        script.write_text(body, encoding="utf-8")
+        self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
+
+        result = json.loads(
+            tt.terminal_tool(command=f"python {script}", force=True)
+        )
 
         assert result["exit_code"] == 1
         assert "referenced script" in result["error"]
